@@ -22,6 +22,19 @@ import type { Invoice, InvoiceCategory, Principal } from "@/types/database";
  * Access matches Encode Invoices' edit roles (ADMIN/LOGISTICS_OFFICER/
  * LOGISTICS_ASSOCIATE) -- the people who actually hand documents to JMD --
  * not JMD's own roles, which only get view access to Encode Invoices.
+ *
+ * Selection is a cart lifted to this top-level component (keyed by invoice
+ * id, holding the full row) rather than local state inside each tab. That
+ * lets a planner search for one invoice on one tab/date, check it, search
+ * for a completely different one (different tab, different date, different
+ * doc #), check that too, and keep doing this across as many searches as
+ * needed -- then print everything they've checked as ONE transmittal from
+ * the cart panel at the bottom. All four category tabs stay mounted (hidden
+ * via CSS, not unmounted) so switching tabs never drops a tab's filters or
+ * the global cart. "All dates" defaults ON, since filtering to a single
+ * encoded date before searching was the main source of "iisa lang pwedeng
+ * ilagay" friction -- planners search by doc #/branch across any date now,
+ * and can still narrow to one encoded date if they want to.
  */
 
 const TABS: { value: InvoiceCategory; label: string }[] = [
@@ -54,6 +67,45 @@ const PAGE_SIZE = 50;
 export default function JmdTransmittalPage() {
   const [tab, setTab] = useState<InvoiceCategory>("CONSIGNMENT");
 
+  // The transmittal cart: every invoice checked so far, across every tab,
+  // date filter, and search -- keyed by id so re-checking the same invoice
+  // twice is a no-op. This is the single source of truth for what prints.
+  const [cart, setCart] = useState<Map<string, Invoice>>(new Map());
+
+  const toggleCart = useCallback((inv: Invoice) => {
+    setCart((prev) => {
+      const next = new Map(prev);
+      if (next.has(inv.id)) next.delete(inv.id);
+      else next.set(inv.id, inv);
+      return next;
+    });
+  }, []);
+
+  const removeFromCart = useCallback((id: string) => {
+    setCart((prev) => {
+      const next = new Map(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const clearCart = useCallback(() => setCart(new Map()), []);
+
+  const cartItems = useMemo(
+    () =>
+      Array.from(cart.values()).sort((a, b) =>
+        (a.document_no_sort ?? "").localeCompare(b.document_no_sort ?? "")
+      ),
+    [cart]
+  );
+  const cartTotal = useMemo(() => cartItems.reduce((sum, i) => sum + (i.amount ?? 0), 0), [cartItems]);
+
+  function handlePrint() {
+    if (cartItems.length === 0) return;
+    const ids = cartItems.map((i) => i.id).join(",");
+    window.open(`/jmd-transmittal/print?ids=${encodeURIComponent(ids)}`, "_blank");
+  }
+
   return (
     <RequireRole roles={["ADMIN", "LOGISTICS_OFFICER", "LOGISTICS_ASSOCIATE"]}>
       <div>
@@ -61,40 +113,73 @@ export default function JmdTransmittalPage() {
           <div>
             <h1 className="page-title">JMD Transmittal</h1>
             <p className="page-subtitle">
-              Check off the invoices being forwarded to JMD, then print a transmittal for JMD to
-              sign as proof of receipt before you release those invoices to them.
+              Search and check off invoices being forwarded to JMD -- across any tab, date, or
+              search -- then print one transmittal for everything you&apos;ve checked below.
             </p>
           </div>
         </div>
 
         <div className="mt-4 flex flex-wrap gap-2">
-          {TABS.map((t) => (
-            <button
-              key={t.value}
-              type="button"
-              className={tab === t.value ? "tab-button tab-button-active" : "tab-button tab-button-inactive"}
-              onClick={() => setTab(t.value)}
-            >
-              {t.label}
-            </button>
-          ))}
+          {TABS.map((t) => {
+            const countInTab = cartItems.filter((i) => i.category === t.value).length;
+            return (
+              <button
+                key={t.value}
+                type="button"
+                className={tab === t.value ? "tab-button tab-button-active" : "tab-button tab-button-inactive"}
+                onClick={() => setTab(t.value)}
+              >
+                {t.label}
+                {countInTab > 0 && (
+                  <span className="ml-1.5 rounded-full bg-brand-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                    {countInTab}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
-        <SelectTab key={tab} category={tab} />
+        {/* All four tabs stay mounted -- only hidden via CSS -- so each
+            tab's own filters/search/results survive switching tabs, the
+            same way the shared cart below survives it. */}
+        {TABS.map((t) => (
+          <div key={t.value} className={tab === t.value ? "" : "hidden"}>
+            <SelectTab category={t.value} cart={cart} onToggle={toggleCart} />
+          </div>
+        ))}
+
+        <TransmittalCart
+          items={cartItems}
+          total={cartTotal}
+          onRemove={removeFromCart}
+          onClear={clearCart}
+          onPrint={handlePrint}
+        />
       </div>
     </RequireRole>
   );
 }
 
-function SelectTab({ category }: { category: InvoiceCategory }) {
+function SelectTab({
+  category,
+  cart,
+  onToggle,
+}: {
+  category: InvoiceCategory;
+  cart: Map<string, Invoice>;
+  onToggle: (inv: Invoice) => void;
+}) {
   const label = TABS.find((t) => t.value === category)?.label ?? category;
 
   const [encodedDate, setEncodedDate] = useState(todayStr());
-  const [allDates, setAllDates] = useState(false);
+  // Defaults ON: a planner building a transmittal is usually hunting for
+  // specific invoices by doc #/branch, not by when they happened to get
+  // encoded -- defaulting to one day meant most searches came up empty.
+  const [allDates, setAllDates] = useState(true);
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [checked, setChecked] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
@@ -138,7 +223,8 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
       const rows = (data ?? []) as Invoice[];
       setInvoices(rows);
       setHasMore(rows.length === PAGE_SIZE);
-      setChecked(new Set());
+      // Selection lives in the parent's cart now, not here -- changing the
+      // search/date/tab must NOT clear what's already been checked.
     } catch {
       setErrorMsg("Could not load invoices. Connect a Supabase project to see live data.");
       setInvoices([]);
@@ -179,21 +265,16 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
     }
   }
 
-  function toggleRow(id: string) {
-    setChecked((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
+  function selectAllShown() {
+    invoices.forEach((inv) => {
+      if (!cart.has(inv.id)) onToggle(inv);
     });
   }
 
-  function selectAllShown() {
-    setChecked(new Set(invoices.map((i) => i.id)));
-  }
-
-  function clearSelection() {
-    setChecked(new Set());
+  function deselectShown() {
+    invoices.forEach((inv) => {
+      if (cart.has(inv.id)) onToggle(inv);
+    });
   }
 
   function retailChainLabel(inv: Invoice) {
@@ -204,34 +285,16 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
     return inv.company_name_raw ?? "—";
   }
 
-  const selectedAmount = useMemo(
-    () => invoices.filter((i) => checked.has(i.id)).reduce((sum, i) => sum + (i.amount ?? 0), 0),
-    [invoices, checked]
+  const shownSelected = useMemo(() => invoices.filter((i) => cart.has(i.id)), [invoices, cart]);
+  const shownSelectedAmount = useMemo(
+    () => shownSelected.reduce((sum, i) => sum + (i.amount ?? 0), 0),
+    [shownSelected]
   );
-
-  function handlePrint() {
-    if (checked.size === 0) return;
-    const ids = Array.from(checked).join(",");
-    window.open(`/jmd-transmittal/print?ids=${encodeURIComponent(ids)}`, "_blank");
-  }
 
   return (
     <div className="card mt-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex flex-wrap items-end gap-3">
-          <div>
-            <label className="label" htmlFor="encodedDate">
-              Encoded On
-            </label>
-            <input
-              id="encodedDate"
-              type="date"
-              className="input"
-              value={encodedDate}
-              onChange={(e) => setEncodedDate(e.target.value)}
-              disabled={allDates}
-            />
-          </div>
           <label className="flex items-center gap-2 pb-2 text-sm text-gray-600">
             <input
               type="checkbox"
@@ -240,6 +303,19 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
             />
             All dates
           </label>
+          <div>
+            <label className="label" htmlFor={`encodedDate-${category}`}>
+              Encoded On
+            </label>
+            <input
+              id={`encodedDate-${category}`}
+              type="date"
+              className="input"
+              value={encodedDate}
+              onChange={(e) => setEncodedDate(e.target.value)}
+              disabled={allDates}
+            />
+          </div>
           <div className="min-w-[220px]">
             <label className="label" htmlFor={`search-${category}`}>
               Search
@@ -255,8 +331,10 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
           </div>
         </div>
         <div className="text-right">
-          <p className="text-xs uppercase tracking-wide text-gray-500">Selected Amount</p>
-          <p className="text-xl font-bold text-brand-700">{formatMoney(selectedAmount)}</p>
+          <p className="text-xs uppercase tracking-wide text-gray-500">Checked In This List</p>
+          <p className="text-xl font-bold text-brand-700">
+            {shownSelected.length} <span className="text-sm font-normal text-gray-500">/ {formatMoney(shownSelectedAmount)}</span>
+          </p>
         </div>
       </div>
 
@@ -266,8 +344,8 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
         <button type="button" className="tab-button tab-button-inactive" onClick={selectAllShown} disabled={invoices.length === 0}>
           Select All Shown
         </button>
-        <button type="button" className="tab-button tab-button-inactive" onClick={clearSelection} disabled={checked.size === 0}>
-          Clear Selection
+        <button type="button" className="tab-button tab-button-inactive" onClick={deselectShown} disabled={shownSelected.length === 0}>
+          Deselect Shown
         </button>
       </div>
 
@@ -294,9 +372,9 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
             </thead>
             <tbody className="divide-y divide-gray-100">
               {invoices.map((inv) => (
-                <tr key={inv.id}>
+                <tr key={inv.id} className={cart.has(inv.id) ? "bg-brand-50/60" : undefined}>
                   <td className="py-2 pr-4">
-                    <input type="checkbox" checked={checked.has(inv.id)} onChange={() => toggleRow(inv.id)} />
+                    <input type="checkbox" checked={cart.has(inv.id)} onChange={() => onToggle(inv)} />
                   </td>
                   <td className="py-2 pr-4 font-medium text-gray-800">{inv.document_no}</td>
                   <td className="py-2 pr-4">{retailChainLabel(inv)}</td>
@@ -320,15 +398,93 @@ function SelectTab({ category }: { category: InvoiceCategory }) {
           </button>
         </div>
       )}
+    </div>
+  );
+}
 
-      <button
-        type="button"
-        className="btn-primary mt-6"
-        onClick={handlePrint}
-        disabled={checked.size === 0}
-      >
-        Print Transmittal ({checked.size})
-      </button>
+function TransmittalCart({
+  items,
+  total,
+  onRemove,
+  onClear,
+  onPrint,
+}: {
+  items: Invoice[];
+  total: number;
+  onRemove: (id: string) => void;
+  onClear: () => void;
+  onPrint: () => void;
+}) {
+  function categoryLabel(cat: InvoiceCategory) {
+    return TABS.find((t) => t.value === cat)?.label ?? cat;
+  }
+
+  return (
+    <div className="card mt-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-gray-800">Selected for Transmittal</h2>
+          <p className="text-sm text-gray-500">
+            Everything checked above -- from any tab, date, or search -- prints together as one
+            transmittal.
+          </p>
+        </div>
+        <div className="text-right">
+          <p className="text-xs uppercase tracking-wide text-gray-500">Total Amount</p>
+          <p className="text-xl font-bold text-brand-700">{formatMoney(total)}</p>
+        </div>
+      </div>
+
+      {items.length === 0 ? (
+        <p className="mt-3 text-sm text-gray-400">
+          No invoices checked yet. Check the boxes above (on any tab) to add them here.
+        </p>
+      ) : (
+        <div className="mt-3 max-h-80 table-scroll-container">
+          <table className="min-w-full divide-y divide-gray-200 text-sm">
+            <thead>
+              <tr className="text-left text-xs font-semibold uppercase text-gray-500">
+                <th className="py-2 pr-4">Document #</th>
+                <th className="py-2 pr-4">Category</th>
+                <th className="py-2 pr-4">Amount</th>
+                <th className="py-2 pr-4" />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {items.map((inv) => (
+                <tr key={inv.id}>
+                  <td className="py-2 pr-4 font-medium text-gray-800">{inv.document_no}</td>
+                  <td className="py-2 pr-4">{categoryLabel(inv.category)}</td>
+                  <td className="py-2 pr-4">{formatMoney(inv.amount)}</td>
+                  <td className="py-2 pr-4 text-right">
+                    <button
+                      type="button"
+                      className="text-xs font-medium text-red-600 hover:underline"
+                      onClick={() => onRemove(inv.id)}
+                    >
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button type="button" className="btn-primary" onClick={onPrint} disabled={items.length === 0}>
+          Print Transmittal ({items.length})
+        </button>
+        <button
+          type="button"
+          className="tab-button tab-button-inactive"
+          onClick={onClear}
+          disabled={items.length === 0}
+        >
+          Clear All
+        </button>
+      </div>
     </div>
   );
 }
