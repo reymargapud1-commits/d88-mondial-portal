@@ -79,7 +79,17 @@ async function geocodeStops(addresses: string[]): Promise<(GeoPoint | null)[]> {
  *  duration, or null if routing failed. */
 async function fetchRoute(
   points: GeoPoint[]
-): Promise<{ path: GeoPoint[]; distanceKm: number; durationMin: number } | null> {
+): Promise<{
+  path: GeoPoint[];
+  distanceKm: number;
+  durationMin: number;
+  /** Per-leg (stop-to-stop) distance/time, in the same order as `points` --
+   *  one entry fewer than `points.length`, since a leg sits BETWEEN two
+   *  stops. Used by buildRouteSequenceEstimate() to show cumulative
+   *  distance/time per stop; buildPrintableRouteMap() ignores this and
+   *  only uses the totals above. */
+  legs: { distanceKm: number; durationMin: number }[];
+} | null> {
   if (points.length < 2) return null;
   try {
     const coords = points.map((p) => `${p.lon},${p.lat}`).join(";");
@@ -90,11 +100,16 @@ async function fetchRoute(
     const data = await res.json();
     const route = data?.routes?.[0];
     const coordsArr = route?.geometry?.coordinates as [number, number][] | undefined;
+    const legsArr = route?.legs as { distance: number; duration: number }[] | undefined;
     if (!coordsArr || !route) return null;
     return {
       path: coordsArr.map(([lon, lat]) => ({ lat, lon })),
       distanceKm: route.distance / 1000,
       durationMin: route.duration / 60,
+      legs: (legsArr ?? []).map((l) => ({
+        distanceKm: l.distance / 1000,
+        durationMin: l.duration / 60,
+      })),
     };
   } catch {
     return null;
@@ -216,6 +231,101 @@ export async function buildPrintableRouteMap(addresses: string[]): Promise<Route
     imageUrl: buildStaticRouteMapUrl(points, route?.path ?? null),
     distanceKm: route?.distanceKm ?? null,
     durationMin: route?.durationMin ?? null,
+    unresolvedCount,
+  };
+}
+
+export interface RouteSequenceStop {
+  /** Original address text, as given (not the geocoded/normalized form). */
+  address: string;
+  /** False if this stop's address couldn't be geocoded -- cumulative
+   *  distance/time are not meaningful for it and are left null, same as
+   *  the dropped-stop handling in buildPrintableRouteMap. */
+  resolved: boolean;
+  cumulativeDistanceKm: number | null;
+  cumulativeDurationMin: number | null;
+}
+
+export interface RouteSequenceResult {
+  /** One entry per input address, in the EXACT order given. */
+  stops: RouteSequenceStop[];
+  totalDistanceKm: number | null;
+  totalDurationMin: number | null;
+  unresolvedCount: number;
+}
+
+/** Per-stop cumulative distance/time estimate for the Route Plan board's
+ *  "Route Sequence" panel -- same free OSRM driving-route data already used
+ *  for the printable route map (lib/routeMap.ts's buildPrintableRouteMap),
+ *  but here the per-leg breakdown (routes[0].legs[]) is kept instead of
+ *  being collapsed into a single total, so each stop can show how far and
+ *  how long into the trip it falls. No live traffic, no API key, and stops
+ *  are never reordered -- same constraints as the rest of this file. */
+export async function buildRouteSequenceEstimate(addresses: string[]): Promise<RouteSequenceResult> {
+  const clean = addresses.map((a) => a.trim()).filter(Boolean);
+  if (clean.length === 0) {
+    return { stops: [], totalDistanceKm: null, totalDurationMin: null, unresolvedCount: 0 };
+  }
+
+  const geocoded = await geocodeStops(clean);
+  const resolvedPoints = geocoded.filter((p): p is GeoPoint => p !== null);
+  const unresolvedCount = geocoded.length - resolvedPoints.length;
+
+  if (resolvedPoints.length < 2) {
+    // Not enough resolved stops to ask OSRM for a route -- still report
+    // each stop's resolved/unresolved state so the panel can say which
+    // address(es) need fixing, instead of just failing silently.
+    return {
+      stops: clean.map((address, i) => ({
+        address,
+        resolved: geocoded[i] !== null,
+        cumulativeDistanceKm: null,
+        cumulativeDurationMin: null,
+      })),
+      totalDistanceKm: null,
+      totalDurationMin: null,
+      unresolvedCount,
+    };
+  }
+
+  const route = await fetchRoute(resolvedPoints);
+  const legs = route?.legs ?? null;
+
+  // Walk the ORIGINAL address order, accumulating distance/time only across
+  // resolved stops -- an unresolved stop contributes no leg (OSRM never saw
+  // it) and leaves the running total unchanged.
+  let cumDistanceKm = 0;
+  let cumDurationMin = 0;
+  let legIndex = 0;
+  let sawFirstResolved = false;
+  const stops: RouteSequenceStop[] = clean.map((address, i) => {
+    const isResolved = geocoded[i] !== null;
+    if (!isResolved) {
+      return { address, resolved: false, cumulativeDistanceKm: null, cumulativeDurationMin: null };
+    }
+    if (!sawFirstResolved) {
+      // First resolved stop is the route's starting point.
+      sawFirstResolved = true;
+      return { address, resolved: true, cumulativeDistanceKm: 0, cumulativeDurationMin: 0 };
+    }
+    const leg = legs?.[legIndex];
+    legIndex++;
+    if (leg) {
+      cumDistanceKm += leg.distanceKm;
+      cumDurationMin += leg.durationMin;
+    }
+    return {
+      address,
+      resolved: true,
+      cumulativeDistanceKm: Math.round(cumDistanceKm * 10) / 10,
+      cumulativeDurationMin: Math.round(cumDurationMin),
+    };
+  });
+
+  return {
+    stops,
+    totalDistanceKm: route ? Math.round(route.distanceKm * 10) / 10 : null,
+    totalDurationMin: route ? Math.round(route.durationMin) : null,
     unresolvedCount,
   };
 }

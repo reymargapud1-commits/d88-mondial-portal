@@ -9,6 +9,7 @@ import { useToast } from "@/components/Toast";
 import { findOrCreateDeliveryReason } from "@/lib/invoiceHelpers";
 import { ensureVarianceLog } from "@/lib/varianceLog";
 import { buildGoogleMapsRouteUrl } from "@/lib/googleMapsRoute";
+import { buildRouteSequenceEstimate, type RouteSequenceResult } from "@/lib/routeMap";
 import type {
   RoutePlanTruck,
   RoutePlanInvoice,
@@ -238,6 +239,14 @@ export default function TruckCard({
   // with many drops doesn't force a long scroll -- expand a row to reach the
   // full edit panel (rate, delivery date, reason, actions, etc.).
   const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(new Set());
+  // Route Sequence & Trip Time Estimate panel (JMD-style) -- click-to-
+  // calculate rather than auto-fetched on expand, since it costs a real
+  // network round trip (Nominatim geocoding + one OSRM call) per truck and
+  // the board can have many trucks expanded at once. Free OSRM/Nominatim
+  // only -- no live traffic, no API key, same as the printable route map.
+  const [routeEstimate, setRouteEstimate] = useState<RouteSequenceResult | null>(null);
+  const [loadingRouteEstimate, setLoadingRouteEstimate] = useState(false);
+  const [routeEstimateError, setRouteEstimateError] = useState<string | null>(null);
   const toggleRowExpanded = useCallback((rowId: string) => {
     setExpandedRowIds((prev) => {
       const next = new Set(prev);
@@ -1319,14 +1328,40 @@ export default function TruckCard({
   // point, the last drop its destination, everything between an ordered
   // waypoint. Excludes the trailing "unassigned" group (dropNo === null),
   // since those stops haven't been placed in the route sequence yet.
-  const mapsUrl = buildGoogleMapsRouteUrl(
-    effectiveGroups
-      .filter((g) => g.dropNo !== null)
-      .map((g) => {
-        const firstRow = g.rows[0];
-        return firstRow?.delivery_address || firstRow?.invoice?.branch_address || "";
-      })
-  );
+  const orderedDropGroups = effectiveGroups.filter((g) => g.dropNo !== null);
+  const orderedStopAddresses = orderedDropGroups.map((g) => {
+    const firstRow = g.rows[0];
+    return firstRow?.delivery_address || firstRow?.invoice?.branch_address || "";
+  });
+  // Parallel to orderedStopAddresses/routeEstimate.stops -- lets the Route
+  // Sequence panel label each row with its real Drop No. instead of a plain
+  // 1,2,3 index, since drop numbers can skip (e.g. 1, 2, 4).
+  const orderedDropNumbers = orderedDropGroups.map((g) => g.dropNo);
+  const mapsUrl = buildGoogleMapsRouteUrl(orderedStopAddresses);
+
+  // Plain function (not useCallback) so it always closes over the CURRENT
+  // orderedStopAddresses -- this card re-renders whenever rows/drop_no
+  // change, and a memoized version would silently estimate a stale sequence
+  // after a drop is reordered.
+  const handleEstimateRoute = async () => {
+    setLoadingRouteEstimate(true);
+    setRouteEstimateError(null);
+    try {
+      const result = await buildRouteSequenceEstimate(orderedStopAddresses);
+      setRouteEstimate(result);
+    } catch {
+      setRouteEstimateError("Could not compute the route estimate. Please try again.");
+    } finally {
+      setLoadingRouteEstimate(false);
+    }
+  };
+
+  function formatDuration(min: number): string {
+    if (min < 60) return `${Math.round(min)} min`;
+    const h = Math.floor(min / 60);
+    const m = Math.round(min % 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
 
   return (
     <>
@@ -1722,6 +1757,86 @@ export default function TruckCard({
       {expanded && (
         <div className={`card mt-2 ${isConvoy ? "ml-6 bg-gray-50/60" : "bg-gray-50/50"}`}>
             {actionError && <p className="mb-2 text-sm text-red-600">{actionError}</p>}
+
+            {/* Route Sequence & Trip Time Estimate -- JMD-style panel, free
+                OSRM-based estimate (no live traffic, no API key). Calculated
+                on click rather than automatically, since it costs a real
+                geocoding + routing round trip and this card can be expanded
+                for many trucks at once on a busy board. */}
+            <div className="mb-3 rounded-md border border-gray-200 bg-white p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-gray-700">Route Sequence &amp; Trip Time Estimate</h3>
+                <button
+                  type="button"
+                  className="tab-button tab-button-inactive whitespace-nowrap text-xs disabled:opacity-50"
+                  onClick={handleEstimateRoute}
+                  disabled={loadingRouteEstimate || orderedStopAddresses.length < 2}
+                  title={
+                    orderedStopAddresses.length < 2
+                      ? "Need at least 2 drops to estimate a route"
+                      : "Estimate distance and travel time per stop (free routing, no live traffic)"
+                  }
+                >
+                  {loadingRouteEstimate ? "Calculating…" : routeEstimate ? "Recalculate" : "Estimate Trip Time"}
+                </button>
+              </div>
+
+              {orderedStopAddresses.length < 2 && (
+                <p className="mt-2 text-xs text-gray-400">
+                  Add at least 2 drops to this truck to estimate a route sequence.
+                </p>
+              )}
+
+              {routeEstimateError && <p className="mt-2 text-xs text-red-600">{routeEstimateError}</p>}
+
+              {!routeEstimateError && routeEstimate && (
+                <div className="mt-2">
+                  {routeEstimate.totalDistanceKm !== null && routeEstimate.totalDurationMin !== null && (
+                    <p className="mb-2 text-xs text-gray-600">
+                      Total:{" "}
+                      <span className="font-medium text-gray-800">{routeEstimate.totalDistanceKm} km</span>
+                      {" · "}
+                      <span className="font-medium text-gray-800">
+                        {formatDuration(routeEstimate.totalDurationMin)}
+                      </span>{" "}
+                      estimated driving time (no live traffic)
+                    </p>
+                  )}
+                  <div className="space-y-1">
+                    {routeEstimate.stops.map((stop, i) => (
+                      <div
+                        key={`${stop.address}-${i}`}
+                        className="flex items-center justify-between gap-2 rounded border border-gray-100 bg-gray-50/60 px-2 py-1 text-xs"
+                      >
+                        <span className="flex-1 truncate text-gray-700" title={stop.address}>
+                          <span className="font-medium text-gray-500">
+                            Drop {orderedDropNumbers[i] ?? i + 1}:
+                          </span>{" "}
+                          {stop.address || "—"}
+                        </span>
+                        {stop.resolved ? (
+                          <span className="whitespace-nowrap text-gray-600">
+                            {stop.cumulativeDistanceKm} km · {formatDuration(stop.cumulativeDurationMin ?? 0)}
+                          </span>
+                        ) : (
+                          <span className="whitespace-nowrap text-amber-600">Address not found</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  {routeEstimate.unresolvedCount > 0 && (
+                    <p className="mt-2 text-[10px] text-amber-600">
+                      {routeEstimate.unresolvedCount} stop(s) could not be located and are excluded from the
+                      distance/time totals above.
+                    </p>
+                  )}
+                  <p className="mt-2 text-[10px] text-gray-400">
+                    Distance/time is cumulative from Drop 1, based on free driving-route data -- not actual
+                    traffic conditions.
+                  </p>
+                </div>
+              )}
+            </div>
 
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-gray-700">Assigned Invoices</h3>
